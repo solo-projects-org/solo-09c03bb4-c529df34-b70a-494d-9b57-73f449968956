@@ -2,10 +2,30 @@
 
 - 交付目录：`/workspace`（FastAPI + SQLite + Docker Compose）
 - 核对时间：2026-12-07
-- 结论：**需求规定的核心链路已全部实现，并在本沙箱用进程内自测、真实 uvicorn
-  HTTP 自测、curl 脚本、失败注入与并发压测实测通过**；唯一未在本沙箱执行的是
-  `docker compose build/up`（环境内没有 Docker CLI/引擎且无 root），原因与替代
-  验证见第 3 节“未完成/限制”。
+- 本次修订：修复“撤回与更正交错”的状态回退、撤回记录覆盖与并发写入问题
+  （详见第 0 节“本次修复”）。
+- 结论：**需求规定的核心链路与本次修复项均已实现，并在本沙箱用进程内自测、
+  真实 uvicorn HTTP 自测、curl 演示脚本、失败注入、长时间持锁与并发压测实测
+  通过**；唯一未在本沙箱执行的是 `docker compose build/up`（环境内没有 Docker
+  CLI/引擎且无 root），原因与替代验证见第 3 节“未完成/限制”。
+
+---
+
+## 0. 本次修复（撤回 / 更正 / 并发）
+
+| 问题（复现现象） | 根因 | 修复 |
+|---|---|---|
+| 撤回成功后，再做批次版号更正，单据可能又变成“须撤回” | 更正事务在**未持写锁前**读取单据状态，把锁外读到的旧 `withdrawn`/`issued` 写回；且 `withdrawn` 分支只记动作，没有防回退的设计意图落地 | 更正整段进入 `BEGIN IMMEDIATE`，**持锁后**才读取批次与单据；`withdrawn` 分支明确保持终态、不改任何状态字段；逐单影响记录 `previously_withdrawn` 并提供 `previously_withdrawn_orders` / 回执 |
+| 更正前发起的下发请求把它改回“已下发” | `issue_order` 先读状态、再重核、再写，读与写之间没有写锁，可能以更正前的旧快照覆盖新状态 | 下发整段进入 `BEGIN IMMEDIATE`，持锁后重新读取最新状态并重核；遇到 `withdraw_required` / `withdrawn` 一律 409，不再回到 `issued` |
+| 两人同时撤回，后写的原因覆盖前一次的记录 | `withdraw_order` 读-判-写无写锁，两个请求都看到 `issued`，后提交者覆盖 `withdrawn_at`/`withdraw_reason` | 撤回整段进入 `BEGIN IMMEDIATE`，锁内重读；后到者看到 `withdrawn` 返回 `409 already_withdrawn`；`UPDATE ... WHERE status IN (...)` 兜底，绝不覆盖首次记录 |
+| 须撤回清单里仍有已撤回单 | 同上（被改回 `withdraw_required` 后自然进入清单） | 已撤回单不再被迁移为 `withdraw_required`；实测 `?status=withdraw_required` 不含该单 |
+| 写入相撞时可能留下半截改动 / 直接 500 | 旧代码只对更正做了显式事务，其它写流程无统一冲突处理 | 新增 `db.immediate_transaction`：`BEGIN IMMEDIATE` + 忙超时 + 一次短退避重试，仍失败则整体 ROLLBACK 并返回可重试 `409 write_conflict`（`retryable=true`）；导入批次/登记复测单/重核/下发/撤回/更正全部改用它 |
+| 长时段更正期间能否查单 | —（WAL 读不被写阻塞） | 保持并实测：更正经 `SOIL_CORRECT_HOLD_MS` 持锁 1.5s/12s 期间，独立连接 GET 3–4ms 返回 200，读到上一个已提交版本 |
+| 旧数据卷兼容 | `correction_impact` 旧表缺新增列 | `init_schema` 增加幂等迁移（`PRAGMA table_info` 检查后 `ALTER TABLE`，忽略并发重复列） |
+
+兼容性：API 路径与原有字段保持不变；只有新增字段
+（`previously_withdrawn`、`previously_withdrawn_orders`、审计 `receipt`、
+`write_conflict` 错误码），旧调用方无需改动。
 
 ---
 
@@ -27,8 +47,23 @@
 | 更正期间仍能查单 | SQLite WAL + `busy_timeout`；每请求独立连接；实测持锁期间并发 GET 全部 200 且读到旧状态 | ✅ |
 | 须撤回后读数恢复也不自动生效 | 无后台自动任务；`/evaluate` 不改 `withdraw_required`；`/issue` 返回 409 `withdraw_required_sticky`；版号改回复核通过仍保持须撤回（实测） | ✅ |
 | Docker Compose 启动 | `Dockerfile`（python:3.11-slim、非 root、HEALTHCHECK）、`docker-compose.yml`（端口 8000、命名卷、健康检查） | ✅ 文件齐备（运行见限制说明） |
-| 附可试跑的 API 请求 | `examples/api_requests.http`（16 段请求）、`examples/try_api.sh`（curl+断言，实测 `TRY_API_OK`）、Swagger `/docs` | ✅ |
-| 自测登记与改版号并写明实现/实测/未完成 | `scripts/selftest.py`（71 项进程内 / 60 项活服务）、`tests/test_core.py`（12 项）、本报告 | ✅ |
+| 附可试跑的 API 请求 | `examples/api_requests.http`（含撤回/更正交错请求）、`examples/try_api.sh`（实测 `TRY_API_OK`）、`examples/try_interleave.sh`（实测 `TRY_INTERLEAVE_OK`）、Swagger `/docs` | ✅ |
+| 自测登记与改版号并写明实现/实测/未完成 | `scripts/selftest.py`（90 项进程内 / 74 项活服务）、`tests/test_core.py`（12 项）、本报告 | ✅ |
+
+### 1.1 本次修复项对照
+
+| 修复要求 | 实现 | 实测 |
+|---|---|---|
+| 撤回成功后单据保持已撤回 | `withdraw_order` 写锁内重读；`withdrawn` 终态不再迁移 | ✅ 自测 §8、curl 演示 |
+| 时间/原因以首次成功撤回为准 | 锁内重读 + `UPDATE ... WHERE status IN (...)`；后到者 409 不写 | ✅ 自测 §8/§9、活服务并发探针 |
+| 重复撤回提示已撤回 | 409 `already_withdrawn`（附当前单据） | ✅ |
+| 更正若在撤回后生效，照常更新批次版号 | 更正事务照常 `UPDATE batch SET version` | ✅ 批次回读 MSG-V2 |
+| 更正回执/历史记明该单原先已撤回 | `previously_withdrawn`、`previously_withdrawn_orders`、审计 `receipt` | ✅ |
+| 须撤回清单不再有该单 | 不迁移状态；`?status=withdraw_required` 实测不含 | ✅ |
+| 更正前发起的下发请求不得改回已下发 | `issue_order` 写锁内重读，`withdraw_required`/`withdrawn` 一律 409 | ✅ 自测 §8、并发探针 |
+| 写入相撞：等待后按最新状态处理，或提示重试 | `immediate_transaction`：`BEGIN IMMEDIATE` + busy_timeout + 短退避；超时 409 `write_conflict`（retryable） | ✅ 自测 §9（12s 持锁 → 409 可重试；1.5s 持锁 → 等待成功后按最新状态） |
+| 冲突退回/写入失败不得留下改动 | 所有写流程异常统一 ROLLBACK | ✅ 失败注入 + 冲突探针 |
+| 长时段更正期间仍能查单 | WAL + 每请求独立连接 | ✅ 持锁 1.5s/12s 期间 GET 3–4ms 200 |
 
 额外提供：复测单列表/详情/过滤、显式 `/issue` 下发与人工 `/withdraw` 撤回、
 更正审计列表与详情、OpenAPI 文档、统一错误码、输入校验（区间颠倒/越界/跨度
@@ -45,18 +80,19 @@ uvicorn 0.34.0、pydantic 2.10.4、httpx 0.28.1）。工作区未放入虚拟环
 
 ### 2.1 单元测试
 
-命令：`/tmp/soil-venv/bin/python -m unittest discover -s tests -v`
+命令：`python -m unittest discover -s tests -v`
 
 结果：**Ran 12 tests … OK**。覆盖区间交集（含端点相接退化区间、不相交为空、
 空输入）、区间差与保守最小差值、严格阈值边界（`gap=5` 对阈值 5 不通过、
 对 4.9 通过）、多种区间入参归一化、颠倒区间/缺值拒绝、中文层名别名。
 
-### 2.2 进程内端到端自测（登记 + 改版号主路径）
+### 2.2 进程内端到端自测（登记 + 改版号主路径 + 交错 + 写入相撞）
 
-命令：`/tmp/soil-venv/bin/python scripts/selftest.py`
+命令：`python scripts/selftest.py`
 （独立临时 SQLite + FastAPI TestClient，每次运行全新库）
 
-结果：**退出码 0，断言通过 71 项，失败 0 项，打印 `SELFTEST_OK`**。
+结果：**退出码 0，断言通过 90 项，失败 0 项，打印 `SELFTEST_OK`**。
+（原 71 项主链路断言全部保留并通过；新增 §8 交错 14 项、§9 写入相撞 5 项。）
 
 与需求直接相关的实测断言（节选，全部 ✅）：
 
@@ -92,36 +128,68 @@ uvicorn 0.34.0、pydantic 2.10.4、httpx 0.28.1）。工作区未放入虚拟环
 - **更正期间并发读**：工作线程内对持锁（`SOIL_CORRECT_HOLD_MS=1200`）
   的更正服务调用，主线程用独立连接在事务提交前读取：版号仍 `MSG-V1`、
   单子仍 `issued`；提交后版号 `MSG-V2`、单子 `withdraw_required`。
+- **§8 撤回/更正交错**（全部 ✅）：先撤回 `RC-INT-W`（原因“首次撤回原因”）
+  → 重复撤回 409 `already_withdrawn` 且原因/时间不变 → 再更正批次版号：
+  `changed=true`、`previously_withdrawn_orders=[该单]`、
+  `withdraw_required_orders=[]`、逐单影响 `action=withdrawn_untouched`、
+  `previously_withdrawn=true`；批次版号回读 MSG-V2；再改回仍保持 withdrawn；
+  审计 `receipt.orders_kept_withdrawn` 带首次 `withdrawn_at`/`withdraw_reason`；
+  `?status=withdraw_required` 不含该单；`/issue` → 409 `order_withdrawn`，
+  最终状态/原因/时间不变。
+- **§9 写入相撞**：更正持锁 12s（大于 8s busy_timeout）时并发撤回：
+  等待后返回 `409 write_conflict`（`retryable=true`，整体回滚无改动）；
+  更正最终提交，`RC-LOCK` 变 `withdraw_required`；重试撤回成功，
+  只保留一次成功撤回记录；该批次只有 1 条更正事件。另一轮 1.5s 持锁时，
+  并发撤回等待前一笔结束后按最新状态成功，随后更正看到 withdrawn 并保持。
 
 ### 2.3 真实 uvicorn HTTP 实测（与 Dockerfile 相同的启动命令）
 
-以 `SOIL_DB_PATH=/tmp/soil-final/soil.db` 启动：
+以 `SOIL_DB_PATH=/tmp/soil-http/soil.db` 启动：
 
 ```
-/tmp/soil-venv/bin/uvicorn app.main:app --app-dir /workspace --host 127.0.0.1 --port 8000
+python3 -m uvicorn app.main:app --app-dir /workspace --host 127.0.0.1 --port 8200
 ```
 
 - `GET /api/health` → 200（SQLite 3.40.1）；`GET /docs` → 200；
-  `GET /openapi.json` → 200（12 个业务路径）；`GET /` → 307 跳转 `/docs`。
-- 活服务自测：`python scripts/selftest.py --base-url http://127.0.0.1:8000`
-  → **退出码 0，60 项断言全部通过，`SELFTEST_OK`**（固定 ID 的干净库首跑）。
-- 交付脚本：`bash examples/try_api.sh http://127.0.0.1:8000`
-  → **退出码 0，末尾打印 `TRY_API_OK`**，18 条断言全 ✅，关键输出：
+  `GET /openapi.json` → 200；`GET /` → 307 跳转 `/docs`。
+- 活服务自测：`python scripts/selftest.py --base-url http://127.0.0.1:8200`
+  → **退出码 0，74 项断言全部通过，`SELFTEST_OK`**（主流程 60 项 +
+  交错 §8 14 项；脚本使用运行唯一 ID，可重复执行）。
+- 交付脚本 1：`bash examples/try_api.sh http://127.0.0.1:8200`
+  → **退出码 0，末尾打印 `TRY_API_OK`**，18 条断言全 ✅。
+- 交付脚本 2：`bash examples/try_interleave.sh http://127.0.0.1:8200`
+  → **退出码 0，末尾打印 `TRY_INTERLEAVE_OK`**，14 条断言全 ✅，关键输出：
 
   ```
-  主单登记为已下发（实际 issued）
-  跨分钟最小保守差值=4.0 且在第1分钟（实际 4.0@1）
-  同分钟同层两份报数取交集 [22,24]
-  阈值等于最小差值时不通过（严格超过，不含等于）
-  新标记须撤回单号 = RC-MAIN-1207060347-551（实际 ['RC-MAIN-1207060347-551']）
-  失去依据分钟=[0..5]（实际 [0, 1, 2, 3, 4, 5]）
-  版号改回后核算恢复满足，但单子保持须撤回（粘性）
-  对须撤回单下发被 409 拒绝（粘性）
-  人工撤回成功 -> withdrawn
-  TRY_API_OK：导入→登记下发→改版号重核→须撤回→粘性→撤回 全链路通过
+  首次撤回成功 -> withdrawn
+  重复撤回 -> 409 already_withdrawn
+  重复撤回响应中的记录仍是首次撤回（未被覆盖）
+  撤回后的更正仍成功且 changed=true
+  更正不把已撤回单列入须撤回清单（实际 []）
+  更正在逐单影响中记明该单原先已撤回且保持 withdrawn
+  更正响应 previously_withdrawn_orders 含该单
+  更正审计回执记明原已撤回单及首次撤回时间/原因
+  批次版号照常更正为 MSG-V2（实际 MSG-V2）
+  已撤回单下发请求被 409 order_withdrawn 拒绝
+  最终状态仍 withdrawn，时间/原因保持首次记录
+  须撤回清单不再包含该单（清单 0 张）
+  TRY_INTERLEAVE_OK：撤回→重复撤回→更正→下发被拒 交错链路全部符合预期
   ```
 
-  脚本使用每次运行唯一的批次/单号，可对同一常驻服务重复执行。
+### 2.3.1 真实 HTTP 并发探针（4 个独立客户端线程，:8200）
+
+对照真实服务跑的并发探针（非进程内）结果：
+
+- **并发重复撤回 ×10**：每轮恰好一个 200、一个 409 `already_withdrawn`；
+  持久化的 `withdraw_reason` 每次都等于获胜请求的原因，未被后者覆盖。
+- **撤回 vs 更正 ×10**：更正全部成功、批次版号全部 MSG-V2；单据最终
+  全部 `withdrawn`（撤回均先提交），原因保持“race-reason”，无一张回退。
+- **交错实样本**：撤回与更正同时发起（更正持锁 1.5s）时，更正响应
+  `withdraw_required_orders=[]`、`previously_withdrawn_orders=[该单]`，
+  逐单影响 `withdrawn -> withdrawn / withdrawn_untouched / pref=true`，
+  最终单据 `withdrawn` 且原因未变。
+- **下发 vs 更正 ×10**：所有请求只返回 200/409，无 500、无状态回退。
+- 服务端日志 **0 条 Traceback**。
 
 ### 2.4 真实 HTTP 下的原子回滚与并发（额外核验）
 
@@ -138,6 +206,21 @@ uvicorn 0.34.0、pydantic 2.10.4、httpx 0.28.1）。工作区未放入虚拟环
   `withdraw_required_orders=['RC-C2']`；提交后单子 `withdraw_required`；
   脚本打印 `CONCURRENCY_OK`，服务端日志无 Traceback。
 
+### 2.4.1 本次修复项的真实 HTTP 并发核验（:8200，4 线程独立客户端）
+
+- 并发重复撤回 ×10：每轮恰好一 200 / 一 409 `already_withdrawn`，
+  持久化原因等于获胜请求，未被覆盖。
+- 撤回 vs 更正 ×10：更正全部 200，批次版号全部 MSG-V2；撤回全部先提交，
+  单据全部 `withdrawn`，原因未变；无一回退为须撤回。
+- 下发 vs 更正 ×10：只有 200/409，无 500、无状态回退。
+- 交错实样本（更正持锁 1.5s）：更正响应
+  `withdraw_required_orders=[]`、`previously_withdrawn_orders=[该单]`，
+  逐单影响 `withdrawn -> withdrawn / withdrawn_untouched / pref=true`，
+  最终 `withdrawn` 且原因未变；服务端日志 0 Traceback。
+- 长持锁相撞（更正持锁 12s > busy_timeout 8s）：并发撤回等待后返回
+  409 `write_conflict`（`retryable=true`，无任何写入）；更正最终提交后
+  重试撤回成功，只保留一次撤回记录与一条更正事件。
+
 ### 2.5 并发测试发现并修复的真实缺陷（已回归）
 
 首轮真实 HTTP 并发压测中，个别 GET 出现 `Connection reset by peer`/500，
@@ -146,8 +229,8 @@ uvicorn 0.34.0、pydantic 2.10.4、httpx 0.28.1）。工作区未放入虚拟环
 SQLite `check_same_thread=True` 的跨线程限制（
 `ProgrammingError: SQLite objects created in a thread can only be used in that same thread`）。
 修复：`app/db.py::connect` 增加 `check_same_thread=False`
-（每个请求独占连接、不跨线程并发使用，安全）。修复后重跑 2.2 全部 71 项、
-2.3 全部 60 项与 2.4 的 42 并发核验，全部通过且服务端零异常。
+（每个请求独占连接、不跨线程并发使用，安全）。修复后重跑 2.2 全部 90 项、
+2.3 活服务 74 项与 2.4 的 42 并发核验，全部通过且服务端零异常。
 
 ### 2.6 交付物静态核对
 
@@ -184,8 +267,9 @@ SQLite `check_same_thread=True` 的跨线程限制（
    （重复 `batch_id`/`order_no` 返回 409，需换 ID）；无后台定时任务；
    复测分钟跨度上限 10000（`app/config.py` 可调）；未做压测/大数据量基准。
 5. **自测钩子**：`SOIL_CORRECT_HOLD_MS` 与 `SOIL_CORRECT_FAIL_AFTER_UPDATE`
-   保留在 `app/correction.py` 中，仅在显式设置环境变量时生效，用于原子性与
-   并发验证；生产/Compose 默认不设置，行为不受影响。
+   保留在 `app/correction.py` 中，`SOIL_BUSY_RETRY` 在 `app/db.py`，仅在显式
+   设置环境变量时生效，用于原子性、并发与相撞验证；生产/Compose 默认不设置
+   （`SOIL_BUSY_RETRY` 默认开启一次短退避重试，可设 `0` 关闭），业务行为不受影响。
 6. **Git 提交**：按“仅在用户要求时提交”的约定，未创建 git commit；全部交付
    文件位于 `/workspace` 工作区（初始提交为空树）。如需，可直接
    `git add -A && git commit`。
@@ -198,8 +282,9 @@ SQLite `check_same_thread=True` 的跨线程限制（
 cd /workspace
 docker compose up --build -d          # 或见 README 第 3 节本地 venv 方式
 curl -fsS http://127.0.0.1:8000/api/health
-bash examples/try_api.sh              # 期望末尾 TRY_API_OK
-python scripts/selftest.py            # 期望 71 项通过、SELFTEST_OK
+bash examples/try_api.sh              # 主链路，期望末尾 TRY_API_OK
+bash examples/try_interleave.sh       # 撤回/更正交错，期望末尾 TRY_INTERLEAVE_OK
+python scripts/selftest.py            # 期望 90 项通过、SELFTEST_OK
 python -m unittest discover -s tests   # 期望 12 tests OK
 # 浏览器打开 http://localhost:8000/docs 可逐接口试跑
 ```

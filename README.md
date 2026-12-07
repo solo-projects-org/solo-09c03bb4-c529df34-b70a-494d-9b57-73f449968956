@@ -56,6 +56,29 @@ FastAPI + SQLite 实现的墒情复测单后端。背景：墒情站更换探头
    状态不变（响应 `sticky_withdraw=true`）；`POST .../issue` 返回
    `409 withdraw_required_sticky`。人工 `POST .../withdraw` 后进入
    终态 `withdrawn`。需要恢复下发应新开复测单（或按现场流程处理）。
+8. **已撤回是终态，撤回记录不可覆盖**：
+   - 撤回成功后，单据状态保持 `withdrawn`；`withdrawn_at` 与
+     `withdraw_reason` 以**首次成功撤回**为准；
+   - 重复撤回返回 `409 already_withdrawn`，响应里带当前单据，且**不会**
+     改写首次记录；
+   - 在此之后发生的批次版号更正照常生效（批次版号照常更新、历史照常落库），
+     **但不会把已撤回单据改回 `withdraw_required`**：更正响应与
+     `GET /api/corrections/{id}` 的 `receipt.orders_kept_withdrawn` 会记明
+     “该单原先已撤回”（逐单影响 `action=withdrawn_untouched`、
+     `previously_withdrawn=true`）；`withdraw_required_orders` 不包含它，
+     `?status=withdraw_required` 清单里也不会有它；
+   - 已撤回单据调用 `/issue` 返回 `409 order_withdrawn`，不会被改回已下发。
+9. **并发写入**：所有写流程（导入批次 / 登记复测单 / 重核 / 下发 / 撤回 /
+   版号更正）都先 `BEGIN IMMEDIATE` 拿写锁、在锁内读取**最新**状态再修改：
+   - 两笔写入相撞时，后到者等前一笔结束后按最新状态处理（例如撤回先提交，
+     随后的更正就会看到 `withdrawn`；更正先提交，随后的撤回会看到
+     `withdraw_required` 并正常撤回）；
+   - 前一笔长时间持锁、等待超时后仍拿不到锁，则返回可重试的
+     `409 write_conflict`（`retryable=true`），并**整体回滚、不留改动**；
+     调用方拿到锁后重放同一请求即可；
+   - 冲突退回或写入失败的请求不会留下任何批次/单子/审计改动。
+10. **长时段更正期间仍可查单**：WAL 模式下写事务不阻塞读，更正事务持锁期间
+    其他请求照常 `GET` 到上一个已提交版本的单子（实测毫秒级返回）。
 
 ### 核算口径示例（自测与试跑脚本使用的数据）
 
@@ -85,7 +108,8 @@ docker compose up --build -d
 curl -fsS http://127.0.0.1:8000/api/health
 
 # 方式 A：运行附带的可试跑请求脚本（唯一 ID，可重复执行）
-bash examples/try_api.sh
+bash examples/try_api.sh          # 主链路：导入→登记下发→改版号→须撤回→粘性→撤回
+bash examples/try_interleave.sh   # 交错链路：撤回→重复撤回→更正→下发被拒
 
 # 方式 B：打开 Swagger UI 手工点选
 #   http://127.0.0.1:8000/docs
@@ -100,6 +124,11 @@ bash examples/try_api.sh
 
 `try_api.sh` 只依赖 `curl` 与 `python3` 标准库；它会自动等待服务就绪，
 跑完 18 项关键断言并打印 `TRY_API_OK`。
+
+`try_interleave.sh` 演示“更正与撤回交错”：先人工撤回、再重复撤回（应 409）、
+再在撤回之后更正批次版号，断言单据保持已撤回、首次撤回原因/时间不变、
+不进入须撤回清单、审计回执记明“原先已撤回”、`/issue` 被 409 拒绝；末尾打印
+`TRY_INTERLEAVE_OK`。两个脚本都使用运行唯一 ID，可对同一常驻服务重复执行。
 
 ---
 
@@ -138,9 +167,9 @@ SOIL_DB_PATH=./data/soil.db .venv/bin/uvicorn app.main:app --host 127.0.0.1 --po
 | GET | `/api/recheck-orders/{order_no}` | 单子详情 + 最新核算 |
 | POST | `/api/recheck-orders/{order_no}/evaluate` | 按当前读数重新核算（不改状态，粘性保留） |
 | POST | `/api/recheck-orders/{order_no}/issue` | 核验并登记下发；不满足返回 409 + 明细 |
-| POST | `/api/recheck-orders/{order_no}/withdraw` | 人工撤回 `{reason?}` → `withdrawn` |
+| POST | `/api/recheck-orders/{order_no}/withdraw` | 人工撤回 `{reason?}` → `withdrawn`；重复撤回 409 且不改首次记录 |
 | GET | `/api/corrections` | 版号更正事件列表 |
-| GET | `/api/corrections/{id}` | 某次更正的逐单影响（单号/失据分钟/核算） |
+| GET | `/api/corrections/{id}` | 某次更正的逐单影响（单号/失据分钟/核算）+ 回执 `receipt.orders_kept_withdrawn` |
 
 状态机：
 
@@ -149,12 +178,45 @@ POST /api/recheck-orders
         │ 条件满足                │ 条件不满足
         ▼                         ▼
      issued ──版号更正后不满足──▶ withdraw_required ──人工 withdraw──▶ withdrawn
-        ▲                              │
-        │ （仅 registered 可经 /issue 进入）
-   registered ──数据补齐 + /issue 通过──┘
+        ▲                              │                              │
+        │ （仅 registered 可经 /issue 进入）                          │
+   registered ──数据补齐 + /issue 通过──┘                              │
+                                                                     │
+  withdrawn 是终态：之后的版号更正照常更新批次版号并留审计，但不把它改回      │
+  withdraw_required（action=withdrawn_untouched、previously_withdrawn）；  │
+  /issue 返回 409 order_withdrawn，重复 /withdraw 返回 409 already_withdrawn。◀┘
 withdraw_required 的粘性：/evaluate、读数恢复、版号改回都不会自动回到 issued；
 /issue 对该状态返回 409。
 ```
+
+### 已撤回后的版号更正回执（节选）
+
+```json
+{
+  "correction_id": 3,
+  "batch_id": "B-INT-S-...",
+  "old_version": "MSG-V1",
+  "new_version": "MSG-V2",
+  "changed": true,
+  "withdraw_required_orders": [],
+  "previously_withdrawn_orders": ["RC-INT-..."],
+  "orders": [
+    {
+      "order_no": "RC-INT-...",
+      "previous_status": "withdrawn",
+      "new_status": "withdrawn",
+      "action": "withdrawn_untouched",
+      "previously_withdrawn": true,
+      "still_satisfies": false,
+      "lost_basis_minutes": [0]
+    }
+  ]
+}
+```
+
+`GET /api/corrections/{id}` 的 `receipt.orders_kept_withdrawn` 会带上该单当时的
+`status`、`withdrawn_at`、`withdraw_reason` 与说明，作为“更正时该单原已撤回”的
+审计凭据。
 
 ### 导入报文的区间写法（任取一种）
 
@@ -198,6 +260,7 @@ withdraw_required 的粘性：/evaluate、读数恢复、版号改回都不会�
 `batch_not_found`/`order_not_found`/`correction_not_found`(404)、
 `not_issuable`(409)、`withdraw_required_sticky`(409)、
 `order_withdrawn`/`already_withdrawn`/`invalid_transition`(409)、
+`write_conflict`(409，带 `retryable=true`，请求已回滚无改动，可重放)、
 参数校验失败 422、未预期异常 500（事务已回滚）。
 
 ---
@@ -205,20 +268,22 @@ withdraw_required 的粘性：/evaluate、读数恢复、版号改回都不会�
 ## 5. 自测
 
 ```bash
-# 进程内端到端自测：临时 SQLite + FastAPI TestClient，71 项断言
-# （含交集、严格阈值、闭端点、登记下发、改版号、失据分钟、粘性、回滚、并发读）
+# 进程内端到端自测：临时 SQLite + FastAPI TestClient，90 项断言
+# （含交集、严格阈值、闭端点、登记下发、改版号、失据分钟、粘性、回滚、
+#   并发读、撤回/更正交错、写入相撞可重试）
 python scripts/selftest.py
 
-# 对已启动的服务跑同一套主流程（60 项断言）
+# 对已启动的服务跑主流程 + 交错场景（74 项断言，使用运行唯一 ID 可重复执行）
 python scripts/selftest.py --base-url http://127.0.0.1:8000
 
 # 纯逻辑/入参单元测试（12 项）
 python -m unittest discover -s tests -v
 ```
 
-> 自测脚本与 `/tmp` 下的并发/回滚核验脚本使用了两个**仅自测生效**的环境钩子
-> （生产默认关闭）：`SOIL_CORRECT_HOLD_MS` 在更正事务提交前持锁指定毫秒；
-> `SOIL_CORRECT_FAIL_AFTER_UPDATE=1` 在版本更新后主动抛错以验证回滚。
+> 自测脚本使用了两个**仅自测生效**的环境钩子（生产默认关闭）：
+> `SOIL_CORRECT_HOLD_MS` 在更正事务提交前持锁指定毫秒（用于验证更正期间
+> 仍可查单、写入相撞可重试）；`SOIL_CORRECT_FAIL_AFTER_UPDATE=1` 在版本
+> 更新后主动抛错以验证回滚。
 
 ---
 
@@ -229,6 +294,7 @@ python -m unittest discover -s tests -v
 | `SOIL_DB_PATH` | `./data/soil.db`（容器内 `/app/data/soil.db`） | SQLite 文件路径 |
 | `SOIL_HOST` | `0.0.0.0` | 仅供本地脚本参考；容器 CMD 固定绑定 `0.0.0.0` |
 | `SOIL_PORT` | `8000` | 仅供本地脚本参考；容器端口由 Compose 映射 |
+| `SOIL_BUSY_RETRY` | `1` | 写锁等待超时后再补一次短退避重试；设 `0` 关闭 |
 
 ## 7. 目录结构
 
@@ -237,19 +303,20 @@ workspace/
 ├── app/
 │   ├── main.py            # FastAPI 入口、异常处理、启动建表
 │   ├── config.py          # 环境配置与常量
-│   ├── db.py              # SQLite 连接/WAL/建表/种子版号
+│   ├── db.py              # SQLite 连接/WAL/建表/种子版号/写事务封装
 │   ├── schemas.py         # Pydantic 模型与闭区间入参归一化
 │   ├── intervals.py       # 闭区间交集与差值数学（纯函数）
 │   ├── evaluation.py      # 复测单核算引擎
-│   ├── services.py        # 版号/批次/复测单服务
-│   ├── correction.py      # 版号更正原子事务与影响清单
+│   ├── services.py        # 版号/批次/复测单服务（下发/撤回在写锁内判定）
+│   ├── correction.py      # 版号更正原子事务与影响清单/回执
 │   ├── api_routes.py      # HTTP 路由
 │   └── errors.py          # 业务异常
 ├── examples/
-│   ├── api_requests.http  # 可试跑请求集合
-│   └── try_api.sh         # curl 端到端脚本（带断言）
+│   ├── api_requests.http  # 可试跑请求集合（含撤回/更正交错请求）
+│   ├── try_api.sh         # 主链路 curl 端到端脚本（带断言）
+│   └── try_interleave.sh  # 更正与撤回交错 curl 演示（带断言）
 ├── scripts/
-│   └── selftest.py        # 71/60 项端到端自测
+│   └── selftest.py        # 90 项进程内 / 74 项活服务端到端自测
 ├── tests/
 │   └── test_core.py       # 12 项单元测试
 ├── Dockerfile

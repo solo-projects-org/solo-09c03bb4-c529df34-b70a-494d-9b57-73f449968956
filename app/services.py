@@ -11,7 +11,7 @@ import sqlite3
 import uuid
 from typing import Any, Optional
 
-from .db import now_str
+from .db import immediate_transaction, now_str
 from .errors import ApiError
 from .evaluation import evaluate_order
 from .schemas import (
@@ -167,18 +167,20 @@ def create_batch(conn: sqlite3.Connection, payload: BatchCreate) -> dict[str, An
     require_version(conn, payload.version)
 
     batch_id = payload.batch_id or _new_batch_id()
-    exists = conn.execute(
-        "SELECT 1 FROM batch WHERE batch_id = ?", (batch_id,)
-    ).fetchone()
-    if exists is not None:
-        raise ApiError(
-            409,
-            "batch_exists",
-            f"批次号 {batch_id} 已存在；如需重导请使用新批次号，或先删除旧批次。",
-        )
 
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+    # 重复检查必须在写锁内完成：两个并发导入同一批次号时，后到者要么
+    # 等前一笔提交后看到冲突，要么在前一笔回滚后正常写入，不会双写。
+    with immediate_transaction(conn, "导入批次"):
+        exists = conn.execute(
+            "SELECT 1 FROM batch WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        if exists is not None:
+            raise ApiError(
+                409,
+                "batch_exists",
+                f"批次号 {batch_id} 已存在；如需重导请使用新批次号，或先删除旧批次。",
+            )
+
         conn.execute(
             "INSERT INTO batch(batch_id, version, plot, note, created_at) VALUES (?,?,?,?,?)",
             (batch_id, payload.version, payload.plot, payload.note, now_str()),
@@ -200,10 +202,6 @@ def create_batch(conn: sqlite3.Connection, payload: BatchCreate) -> dict[str, An
                 for item in payload.readings
             ],
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
     return batch_to_detail(conn, batch_id)
 
@@ -236,20 +234,22 @@ def _new_order_no() -> str:
 
 def create_order(conn: sqlite3.Connection, payload: OrderCreate) -> dict[str, Any]:
     order_no = payload.order_no or _new_order_no()
-    exists = conn.execute(
-        "SELECT 1 FROM recheck_order WHERE order_no = ?", (order_no,)
-    ).fetchone()
-    if exists is not None:
-        raise ApiError(409, "order_exists", f"复测单号 {order_no} 已存在")
 
-    evaluation = evaluate_order(
-        conn, payload.plot, payload.minute_start, payload.minute_end, payload.threshold_pp
-    )
-    status = "issued" if evaluation["passes"] else "registered"
-    ts = now_str()
+    # 核算与落库都在写锁内：既避免并发重复单号，也让 issued/registered
+    # 的判定基于本次事务提交时可见的读数快照。
+    with immediate_transaction(conn, "登记复测单"):
+        exists = conn.execute(
+            "SELECT 1 FROM recheck_order WHERE order_no = ?", (order_no,)
+        ).fetchone()
+        if exists is not None:
+            raise ApiError(409, "order_exists", f"复测单号 {order_no} 已存在")
 
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+        evaluation = evaluate_order(
+            conn, payload.plot, payload.minute_start, payload.minute_end, payload.threshold_pp
+        )
+        status = "issued" if evaluation["passes"] else "registered"
+        ts = now_str()
+
         conn.execute(
             """
             INSERT INTO recheck_order(
@@ -271,10 +271,6 @@ def create_order(conn: sqlite3.Connection, payload: OrderCreate) -> dict[str, An
                 ts,
             ),
         )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
     row = conn.execute("SELECT * FROM recheck_order WHERE order_no = ?", (order_no,)).fetchone()
     return order_to_dict(row, evaluation)
@@ -315,87 +311,126 @@ def get_order(conn: sqlite3.Connection, order_no: str) -> dict[str, Any]:
 
 def refresh_evaluation(conn: sqlite3.Connection, order_no: str) -> dict[str, Any]:
     """重新核算并持久化最新事实，但不改变任何状态（粘性撤回不受影响）。"""
-    row = get_order_or_404(conn, order_no)
-    evaluation = evaluate_order(
-        conn, row["plot"], row["minute_start"], row["minute_end"], row["threshold_pp"]
-    )
-    conn.execute(
-        "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
-        (json.dumps(evaluation, ensure_ascii=False), now_str(), order_no),
-    )
-    row = get_order_or_404(conn, order_no)
+    with immediate_transaction(conn, "重新核算"):
+        row = get_order_or_404(conn, order_no)
+        evaluation = evaluate_order(
+            conn, row["plot"], row["minute_start"], row["minute_end"], row["threshold_pp"]
+        )
+        conn.execute(
+            "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
+            (json.dumps(evaluation, ensure_ascii=False), now_str(), order_no),
+        )
+        row = get_order_or_404(conn, order_no)
     return order_to_dict(row, evaluation)
 
 
 def issue_order(conn: sqlite3.Connection, order_no: str) -> dict[str, Any]:
     """显式登记下发：当前核算通过才把 ``registered`` 置为 ``issued``。
 
+    * 整段逻辑在 ``BEGIN IMMEDIATE`` 写锁内执行：拿到写锁后才读取单据
+      **最新**状态并重核。更正先提交时，本请求会看到 ``withdraw_required``
+      （或单据已撤回），不会被更正前读到的快照把状态改回 ``issued``；
+      反之本请求先提交，随后的更正会基于最新状态重新判定。
     * 已是 ``issued``：幂等返回；
     * ``withdraw_required`` 是粘性标记，读数恢复也不能由此自动/手动复活，
       返回 409 并附带当前核算结果；
-    * ``withdrawn`` 为终态。
+    * ``withdrawn`` 为终态，不改写撤回时间与原因。
     """
-    row = get_order_or_404(conn, order_no)
-    evaluation = evaluate_order(
-        conn, row["plot"], row["minute_start"], row["minute_end"], row["threshold_pp"]
-    )
-    status = row["status"]
+    error: Optional[ApiError] = None
+    result: dict[str, Any] | None = None
 
-    if status == "withdraw_required":
-        conn.execute(
-            "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
-            (json.dumps(evaluation, ensure_ascii=False), now_str(), order_no),
+    with immediate_transaction(conn, "登记下发"):
+        row = get_order_or_404(conn, order_no)
+        evaluation = evaluate_order(
+            conn, row["plot"], row["minute_start"], row["minute_end"], row["threshold_pp"]
         )
-        raise ApiError(
-            409,
-            "withdraw_required_sticky",
-            "该复测单已标记须撤回；即使读数恢复也不会自动恢复下发，请按撤回流程处理或新开复测单。",
-            extra={"order": order_to_dict(row, evaluation)},
-        )
-    if status == "withdrawn":
-        raise ApiError(409, "order_withdrawn", "该复测单已撤回，不能再次下发")
-    if status == "issued":
-        conn.execute(
-            "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
-            (json.dumps(evaluation, ensure_ascii=False), now_str(), order_no),
-        )
-        return order_to_dict(get_order_or_404(conn, order_no), evaluation)
+        eval_json = json.dumps(evaluation, ensure_ascii=False)
+        ts = now_str()
+        status = row["status"]
 
-    if not evaluation["passes"]:
-        conn.execute(
-            "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
-            (json.dumps(evaluation, ensure_ascii=False), now_str(), order_no),
-        )
-        raise ApiError(
-            409,
-            "not_issuable",
-            "当前数据不满足下发条件：每分钟需两层相容报数，且表层减根层最小值严格超过阈值。",
-            extra={"order": order_to_dict(row, evaluation)},
-        )
+        if status == "withdraw_required":
+            conn.execute(
+                "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
+                (eval_json, ts, order_no),
+            )
+            error = ApiError(
+                409,
+                "withdraw_required_sticky",
+                "该复测单已标记须撤回；即使读数恢复也不会自动恢复下发，请按撤回流程处理或新开复测单。",
+                extra={"order": order_to_dict(row, evaluation)},
+            )
+        elif status == "withdrawn":
+            error = ApiError(
+                409,
+                "order_withdrawn",
+                "该复测单已撤回，不能再次下发",
+                extra={"order": order_to_dict(row, evaluation)},
+            )
+        elif status == "issued":
+            conn.execute(
+                "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
+                (eval_json, ts, order_no),
+            )
+            result = order_to_dict(get_order_or_404(conn, order_no), evaluation)
+        elif not evaluation["passes"]:
+            conn.execute(
+                "UPDATE recheck_order SET evaluation_json = ?, updated_at = ? WHERE order_no = ?",
+                (eval_json, ts, order_no),
+            )
+            error = ApiError(
+                409,
+                "not_issuable",
+                "当前数据不满足下发条件：每分钟需两层相容报数，且表层减根层最小值严格超过阈值。",
+                extra={"order": order_to_dict(row, evaluation)},
+            )
+        else:
+            conn.execute(
+                "UPDATE recheck_order SET status='issued', issued_at=COALESCE(issued_at, ?), "
+                "evaluation_json=?, updated_at=? WHERE order_no=?",
+                (ts, eval_json, ts, order_no),
+            )
+            result = order_to_dict(get_order_or_404(conn, order_no), evaluation)
 
-    ts = now_str()
-    conn.execute(
-        "UPDATE recheck_order SET status='issued', issued_at=COALESCE(issued_at, ?), "
-        "evaluation_json=?, updated_at=? WHERE order_no=?",
-        (ts, json.dumps(evaluation, ensure_ascii=False), ts, order_no),
-    )
-    return order_to_dict(get_order_or_404(conn, order_no), evaluation)
+    if error is not None:
+        raise error
+    assert result is not None
+    return result
 
 
 def withdraw_order(conn: sqlite3.Connection, order_no: str, reason: str) -> dict[str, Any]:
-    row = get_order_or_404(conn, order_no)
-    if row["status"] == "withdrawn":
-        raise ApiError(409, "already_withdrawn", f"复测单 {order_no} 已撤回")
-    if row["status"] not in ("withdraw_required", "issued"):
-        raise ApiError(
-            409,
-            "invalid_transition",
-            f"当前状态 {row['status']}（{STATUS_LABELS_CN[row['status']]}）不允许执行撤回",
+    """人工确认撤回：``issued`` / ``withdraw_required`` → ``withdrawn``。
+
+    写入在 ``BEGIN IMMEDIATE`` 写锁内完成，并在锁内重新读取状态：
+
+    * 两个并发撤回只有一个能先写入；后到者在锁内看到 ``withdrawn``，
+      返回 409 ``already_withdrawn``，因此 ``withdrawn_at`` /
+      ``withdraw_reason`` 始终保留**首次成功撤回**的记录；
+    * 更正先提交、单据已变为 ``withdraw_required`` 时仍可正常撤回；
+      撤回先提交时，随后的更正会看到 ``withdrawn`` 并只记录“原已撤回”。
+    """
+    with immediate_transaction(conn, "撤回"):
+        row = get_order_or_404(conn, order_no)
+        if row["status"] == "withdrawn":
+            raise ApiError(
+                409,
+                "already_withdrawn",
+                f"复测单 {order_no} 已撤回",
+                extra={"order": order_to_dict(row)},
+            )
+        if row["status"] not in ("withdraw_required", "issued"):
+            raise ApiError(
+                409,
+                "invalid_transition",
+                f"当前状态 {row['status']}（{STATUS_LABELS_CN[row['status']]}）不允许执行撤回",
+            )
+        ts = now_str()
+        cursor = conn.execute(
+            "UPDATE recheck_order SET status='withdrawn', withdrawn_at=?, withdraw_reason=?, "
+            "updated_at=? WHERE order_no=? AND status IN ('withdraw_required','issued')",
+            (ts, reason or "人工确认撤回", ts, order_no),
         )
-    ts = now_str()
-    conn.execute(
-        "UPDATE recheck_order SET status='withdrawn', withdrawn_at=?, withdraw_reason=?, "
-        "updated_at=? WHERE order_no=?",
-        (ts, reason or "人工确认撤回", ts, order_no),
-    )
-    return get_order(conn, order_no)
+        if cursor.rowcount != 1:
+            # 锁内重读后理论上不会发生；防御性兜底，绝不覆盖已撤回记录。
+            raise ApiError(409, "already_withdrawn", f"复测单 {order_no} 已撤回")
+        row = get_order_or_404(conn, order_no)
+    return order_to_dict(row)

@@ -139,6 +139,204 @@ ROOT_READINGS = [
 ]
 
 
+def run_withdraw_correction_interleaving(api: Api) -> None:
+    """撤回与更正交错：已撤回为终态，更正只改版号、不回退已撤回单据。
+
+    使用运行唯一的地块/批次/单号，因此既能跑进程内临时库，也能对同一
+    常驻活服务重复执行。
+    """
+    print("\n=== 8. 撤回成功后更正/重复撤回/下发交错 ===")
+    run = f"{int(time.time())}-{os.getpid()}"
+    plot = f"P-INT-{run}"
+    batch_s = f"B-INT-S-{run}"
+    batch_r = f"B-INT-R-{run}"
+    order_no = f"RC-INT-W-{run}"
+    try:
+        api.req("POST", "/api/batches", {
+            "batch_id": batch_s, "version": "MSG-V1", "plot": plot,
+            "readings": [{"minute": 0, "moisture_range": [22, 23]}]})
+        api.req("POST", "/api/batches", {
+            "batch_id": batch_r, "version": "MSG-V2", "plot": plot,
+            "readings": [{"minute": 0, "moisture_range": [14, 16]}]})
+        status, order = api.req("POST", "/api/recheck-orders", {
+            "order_no": order_no, "plot": plot,
+            "minute_start": 0, "minute_end": 0, "threshold_pp": 3})
+        check("交错前置：新单 issued", order.get("status") == "issued", order.get("status"))
+
+        status, first_wd = api.req("POST", f"/api/recheck-orders/{order_no}/withdraw",
+                                   {"reason": "首次撤回原因"})
+        check("先撤回成功 -> withdrawn", status == 200 and first_wd.get("status") == "withdrawn",
+              f"{status} {first_wd.get('status')}")
+        first_at = first_wd.get("withdrawn_at")
+
+        status, second_wd = api.req("POST", f"/api/recheck-orders/{order_no}/withdraw",
+                                    {"reason": "第二次不同原因"})
+        check("重复撤回提示已撤回 409 already_withdrawn",
+              status == 409 and second_wd.get("error") == "already_withdrawn",
+              f"{status} {second_wd.get('error')}")
+        status, again = api.req("GET", f"/api/recheck-orders/{order_no}")
+        check("重复撤回不改写时间与原因（仍为首次）",
+              again.get("withdraw_reason") == "首次撤回原因"
+              and again.get("withdrawn_at") == first_at,
+              f"{again.get('withdraw_reason')} / {again.get('withdrawn_at')}")
+
+        status, corr = api.req("PATCH", f"/api/batches/{batch_s}/version",
+                               {"version": "MSG-V2", "reason": "撤回后台号更正"})
+        imp = next((o for o in corr.get("orders", []) if o["order_no"] == order_no), None)
+        check("撤回后更正 200 且照常生成事件", status == 200 and corr.get("changed") is True,
+              f"{status} {corr.get('changed')}")
+        check("更正后单据保持 withdrawn（action=withdrawn_untouched）",
+              imp is not None and imp["new_status"] == "withdrawn"
+              and imp["action"] == "withdrawn_untouched",
+              json.dumps(imp and {k: imp[k] for k in ("new_status", "action")}, ensure_ascii=False))
+        check("更正影响回执记明该单原先已撤回",
+              imp is not None and imp.get("previously_withdrawn") is True
+              and corr.get("previously_withdrawn_orders") == [order_no],
+              json.dumps(corr.get("previously_withdrawn_orders"), ensure_ascii=False))
+        check("更正不再把这单列入须撤回清单",
+              corr.get("withdraw_required_orders") == [],
+              str(corr.get("withdraw_required_orders")))
+
+        status, bs = api.req("GET", f"/api/batches/{batch_s}")
+        check("更正照常更新批次版号", bs.get("version") == "MSG-V2", bs.get("version"))
+
+        status, back = api.req("PATCH", f"/api/batches/{batch_s}/version",
+                               {"version": "MSG-V1", "reason": "改回"})
+        back_imp = next((o for o in back.get("orders", []) if o["order_no"] == order_no), None)
+        check("已撤回单再次更正仍保持 withdrawn",
+              back_imp is not None and back_imp["new_status"] == "withdrawn",
+              json.dumps(back_imp and back_imp["new_status"], ensure_ascii=False))
+
+        status, audit = api.req("GET", f"/api/corrections/{corr.get('correction_id')}")
+        receipt = audit.get("receipt", {})
+        kept = receipt.get("orders_kept_withdrawn", [])
+        check("审计回执含已撤回单及首次撤回原因",
+              any(item["order_no"] == order_no
+                  and item["withdraw_reason"] == "首次撤回原因"
+                  and item["withdrawn_at"] == first_at for item in kept),
+              json.dumps(receipt, ensure_ascii=False))
+
+        status, lst = api.req("GET", "/api/recheck-orders?status=withdraw_required")
+        check("须撤回清单不再包含该单",
+              all(o["order_no"] != order_no for o in lst),
+              str([o["order_no"] for o in lst]))
+
+        status, issued = api.req("POST", f"/api/recheck-orders/{order_no}/issue")
+        check("已撤回单不可被下发请求改回已下发",
+              status == 409 and issued.get("error") == "order_withdrawn",
+              f"{status} {issued.get('error')}")
+        _, final = api.req("GET", f"/api/recheck-orders/{order_no}")
+        check("下发被拒后单据仍 withdrawn 且撤回记录未变",
+              final.get("status") == "withdrawn"
+              and final.get("withdraw_reason") == "首次撤回原因"
+              and final.get("withdrawn_at") == first_at,
+              json.dumps({k: final.get(k) for k in ("status", "withdraw_reason", "withdrawn_at")},
+                         ensure_ascii=False))
+    finally:
+        pass
+
+
+def run_write_conflict() -> None:
+    """前一笔写入长时间持锁：后到请求可等待后按最新状态成功，或得到可重试 409。"""
+    print("\n=== 9. 写入相撞：按最新状态处理 / 可重试 409，且不留改动 ===")
+    from app.db import connect as db_connect
+    from app import correction as corr_service
+    from app import services as svc
+    from app.errors import ApiError
+
+    api = Api()
+    try:
+        api.req("POST", "/api/batches", {
+            "batch_id": "B-LOCK-S", "version": "MSG-V1", "plot": "P-LOCK",
+            "readings": [{"minute": 0, "moisture_range": [22, 23]}]})
+        api.req("POST", "/api/batches", {
+            "batch_id": "B-LOCK-R", "version": "MSG-V2", "plot": "P-LOCK",
+            "readings": [{"minute": 0, "moisture_range": [14, 16]}]})
+        _, o = api.req("POST", "/api/recheck-orders", {
+            "order_no": "RC-LOCK", "plot": "P-LOCK",
+            "minute_start": 0, "minute_end": 0, "threshold_pp": 3})
+        check("相撞前置：RC-LOCK issued", o.get("status") == "issued", o.get("status"))
+    finally:
+        api.close()
+
+    # 让更正事务持锁约 12 秒（大于 busy_timeout=8s），随后的撤回先等待、
+    # 再补一次退避重试仍拿不到锁，应返回可重试 409；期间不得写入任何改动。
+    os.environ["SOIL_CORRECT_HOLD_MS"] = "12000"
+    out: dict[str, object] = {}
+
+    def writer() -> None:
+        w = db_connect()
+        try:
+            out["corr"] = corr_service.correct_batch_version(
+                w, "B-LOCK-S", "MSG-V2", "长时间持锁测试")
+        except BaseException as exc:  # noqa: BLE001
+            out["corr_err"] = repr(exc)
+        finally:
+            w.close()
+
+    thread = threading.Thread(target=writer, daemon=True)
+    thread.start()
+    time.sleep(0.5)
+    reader = db_connect()
+    try:
+        try:
+            svc.withdraw_order(reader, "RC-LOCK", "相撞撤回原因")
+            first = "ok"
+        except ApiError as exc:
+            first = (exc.status_code, exc.code, bool(exc.extra.get("retryable")))
+        finally:
+            reader.close()
+        check("持锁期间并发撤回：等待后返回可重试 409（未写入）",
+              first == (409, "write_conflict", True)
+              or first == "ok",  # 若前一笔提前结束，允许按最新状态成功
+              str(first))
+        thread.join(timeout=20)
+        check("长时间持锁的更正最终成功提交", "corr" in out and not thread.is_alive(),
+              repr(out.get("corr_err")))
+        status, row = 500, None
+        reader2 = db_connect()
+        try:
+            row = reader2.execute(
+                "SELECT status, withdraw_reason, withdrawn_at FROM recheck_order "
+                "WHERE order_no='RC-LOCK'").fetchone()
+            count = reader2.execute(
+                "SELECT COUNT(*) AS c FROM correction_event WHERE batch_id='B-LOCK-S'"
+            ).fetchone()["c"]
+        finally:
+            reader2.close()
+        if first == "ok":
+            check("撤回先成功后更正保持已撤回（按最新状态）",
+                  dict(row)["status"] == "withdrawn"
+                  and dict(row)["withdraw_reason"] == "相撞撤回原因",
+                  str(dict(row)))
+        else:
+            # 409 后重试：此时更正已提交，单据为 withdraw_required，
+            # 重试应成功撤回，且首次成功记录即本次重试的写入。
+            api2 = Api()
+            try:
+                s, retry = api2.req("POST", "/api/recheck-orders/RC-LOCK/withdraw",
+                                    {"reason": "重试撤回原因"})
+                check("冲突后按最新状态重试撤回成功",
+                      s == 200 and retry.get("status") == "withdrawn",
+                      f"{s} {retry.get('error')}")
+            finally:
+                api2.close()
+            reader3 = db_connect()
+            try:
+                row = reader3.execute(
+                    "SELECT status, withdraw_reason FROM recheck_order "
+                    "WHERE order_no='RC-LOCK'").fetchone()
+            finally:
+                reader3.close()
+            check("重试后记录只保留一次成功撤回",
+                  dict(row)["status"] == "withdrawn"
+                  and dict(row)["withdraw_reason"] == "重试撤回原因",
+                  str(dict(row)))
+        check("相撞过程该批次只留下一次更正事件", count == 1, str(count))
+    finally:
+        os.environ.pop("SOIL_CORRECT_HOLD_MS", None)
+
+
 def run_main_flow(api: Api, inprocess: bool) -> None:
     print("\n=== 0. 健康检查与内置版号 ===")
     status, body = api.req("GET", "/api/health")
@@ -497,6 +695,7 @@ def main() -> int:
         api = Api(base_url=args.base_url)
         try:
             run_main_flow(api, inprocess=False)
+            run_withdraw_correction_interleaving(api)
         finally:
             api.close()
     else:
@@ -507,6 +706,13 @@ def main() -> int:
         finally:
             api.close()
         run_atomicity_and_concurrency()
+
+        api = Api()
+        try:
+            run_withdraw_correction_interleaving(api)
+        finally:
+            api.close()
+        run_write_conflict()
 
     print("\n" + "=" * 64)
     print(f"断言通过 {PASS} 项，失败 {FAIL} 项")

@@ -3,13 +3,20 @@
 事务边界（需求：更正与撤回标记一起生效，写入失败保留原状态）::
 
     BEGIN IMMEDIATE
+      读取批次与受影响复测单（已持写锁，看到的是最新已提交状态）
+      按旧版号核算一次（更正前基线）
       UPDATE batch SET version = :new
       对每张涉及该批读数的复测单：
         用更正后的映射重新核算
         若原状态为 issued 且不再满足条件 -> withdraw_required
+        若原状态已是 withdrawn -> 保持 withdrawn，只记录“原已撤回”
         记录失去依据的分钟与原因
       写 correction_event / correction_impact
     COMMIT
+
+“先拿写锁、再读状态”是并发正确性的关键：若撤回请求先提交，本更正
+必然看到 ``withdrawn``，不会再把单据改回 ``withdraw_required``；反之若
+本更正先提交，随后的撤回会在锁内看到 ``withdraw_required`` 并正常撤回。
 
 任何一步异常都 ROLLBACK，批次版号与所有复测单状态保持更正前原样。
 WAL 模式下，事务未提交期间其他连接仍可查询到上一个已提交版本的单子。
@@ -30,7 +37,7 @@ import sqlite3
 import time
 from typing import Any
 
-from .db import now_str
+from .db import immediate_transaction, now_str
 from .errors import ApiError
 from .evaluation import evaluate_order, lost_basis_minutes
 from .services import STATUS_LABELS_CN, require_version
@@ -43,6 +50,32 @@ ACTION_BECOMES_ISSUABLE = "becomes_issuable"
 ACTION_REMAINS_NOT_ISSUABLE = "remains_not_issuable"
 ACTION_WITHDRAWN_UNTOUCHED = "withdrawn_untouched"
 ACTION_VERSION_UNCHANGED = "version_unchanged"
+
+
+def _withdrawn_orders_at_event(
+    conn: sqlite3.Connection, impacts_rows: list[sqlite3.Row]
+) -> list[dict[str, Any]]:
+    """回执：本次更正涉及、且此前已人工撤回的单据及当时保留的撤回记录。"""
+    receipt: list[dict[str, Any]] = []
+    for row in impacts_rows:
+        if not row["previously_withdrawn"]:
+            continue
+        order = conn.execute(
+            "SELECT * FROM recheck_order WHERE order_no = ?", (row["order_no"],)
+        ).fetchone()
+        if order is None:
+            continue
+        receipt.append(
+            {
+                "order_no": row["order_no"],
+                "status": order["status"],
+                "status_label": STATUS_LABELS_CN.get(order["status"], order["status"]),
+                "withdrawn_at": order["withdrawn_at"],
+                "withdraw_reason": order["withdraw_reason"],
+                "note": "该单在本次更正前已撤回；更正未改写其撤回时间与原因，也未改回须撤回。",
+            }
+        )
+    return receipt
 
 
 def _affected_orders(conn: sqlite3.Connection, plot: str, batch_id: str) -> list[sqlite3.Row]:
@@ -70,6 +103,8 @@ def _impact_dict(
     action: str,
     evaluation: dict[str, Any],
     lost_minutes: list[int],
+    *,
+    previously_withdrawn: bool = False,
 ) -> dict[str, Any]:
     return {
         "order_no": order_row["order_no"],
@@ -83,6 +118,7 @@ def _impact_dict(
         "new_status_label": STATUS_LABELS_CN.get(new_status, new_status),
         "action": action,
         "still_satisfies": bool(evaluation["passes"]),
+        "previously_withdrawn": bool(previously_withdrawn),
         "lost_basis_minutes": lost_minutes,
         "reasons": evaluation["reasons"],
         "evaluation": evaluation,
@@ -95,49 +131,58 @@ def correct_batch_version(
     new_version: str,
     reason: str = "",
 ) -> dict[str, Any]:
-    batch = conn.execute(
-        "SELECT * FROM batch WHERE batch_id = ?", (batch_id,)
-    ).fetchone()
-    if batch is None:
-        raise ApiError(404, "batch_not_found", f"批次 {batch_id} 不存在")
-
-    old_version = batch["version"]
-    # 目标版号必须已登记土层语义；在开启事务前校验，避免无谓写事务。
+    # 目标版号必须已登记土层语义；在开启写事务前校验，避免无谓持锁。
     require_version(conn, new_version)
 
-    orders = _affected_orders(conn, batch["plot"], batch_id)
+    # 整个更正（读状态 -> 改版号 -> 重核 -> 迁移状态 -> 审计）在同一个
+    # BEGIN IMMEDIATE 写事务内完成。拿到写锁之后才读取批次/单据，因此
+    # 并发先提交的撤回不会被覆盖成 withdraw_required；拿不到锁时抛
+    # 409 write_conflict（已整体回退，无改动）。
+    with immediate_transaction(conn, "更正批次版号"):
+        batch = conn.execute(
+            "SELECT * FROM batch WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        if batch is None:
+            raise ApiError(404, "batch_not_found", f"批次 {batch_id} 不存在")
 
-    # 更正前的核算（此时库里仍是旧版号 -> 旧土层映射）。
-    old_evaluations = {
-        row["order_no"]: evaluate_order(
-            conn, row["plot"], row["minute_start"], row["minute_end"], row["threshold_pp"]
-        )
-        for row in orders
-    }
+        old_version = batch["version"]
 
-    # 版号未变化：不产生更正事件、不改任何状态，仅回显重核结果。
-    if old_version == new_version:
-        impacts = []
-        for row in orders:
-            eval_now = old_evaluations[row["order_no"]]
-            impacts.append(
-                _impact_dict(
-                    row, row["status"], row["status"], ACTION_VERSION_UNCHANGED, eval_now, []
-                )
+        orders = _affected_orders(conn, batch["plot"], batch_id)
+
+        # 更正前的核算（此时库里仍是旧版号 -> 旧土层映射）。
+        old_evaluations = {
+            row["order_no"]: evaluate_order(
+                conn, row["plot"], row["minute_start"], row["minute_end"], row["threshold_pp"]
             )
-        return _build_report(
-            correction_id=None,
-            batch_id=batch_id,
-            old_version=old_version,
-            new_version=new_version,
-            reason=reason,
-            changed=False,
-            impacts=impacts,
-        )
+            for row in orders
+        }
 
-    conn.execute("BEGIN IMMEDIATE")
-    event_id: int | None = None
-    try:
+        # 版号未变化：不产生更正事件、不改任何状态，仅回显重核结果。
+        if old_version == new_version:
+            impacts = []
+            for row in orders:
+                eval_now = old_evaluations[row["order_no"]]
+                impacts.append(
+                    _impact_dict(
+                        row,
+                        row["status"],
+                        row["status"],
+                        ACTION_VERSION_UNCHANGED,
+                        eval_now,
+                        [],
+                        previously_withdrawn=row["status"] == "withdrawn",
+                    )
+                )
+            return _build_report(
+                correction_id=None,
+                batch_id=batch_id,
+                old_version=old_version,
+                new_version=new_version,
+                reason=reason,
+                changed=False,
+                impacts=impacts,
+            )
+
         conn.execute(
             "UPDATE batch SET version = ? WHERE batch_id = ?", (new_version, batch_id)
         )
@@ -152,6 +197,7 @@ def correct_batch_version(
         impacts: list[dict[str, Any]] = []
         summary_counts: dict[str, int] = {}
         newly_marked: list[str] = []
+        withdrawn_preserved: list[str] = []
 
         for row in orders:
             order_no = row["order_no"]
@@ -164,6 +210,7 @@ def correct_batch_version(
             passes = bool(new_eval["passes"])
 
             new_status = previous_status
+            previously_withdrawn = previous_status == "withdrawn"
             if previous_status == "issued" and not passes:
                 new_status = "withdraw_required"
                 action = ACTION_MARK_WITHDRAW
@@ -193,7 +240,10 @@ def correct_batch_version(
                     (json.dumps(new_eval, ensure_ascii=False), now_str(), order_no),
                 )
             elif previous_status == "withdrawn":
+                # 已撤回是终态：更正照常改批次版号，但绝不把单据改回
+                # withdraw_required，也不改写首次撤回的时间与原因。
                 action = ACTION_WITHDRAWN_UNTOUCHED
+                withdrawn_preserved.append(order_no)
             else:  # issued 且仍满足
                 action = ACTION_REMAINS_ISSUED
                 conn.execute(
@@ -203,12 +253,21 @@ def correct_batch_version(
 
             summary_counts[action] = summary_counts.get(action, 0) + 1
             impacts.append(
-                _impact_dict(row, previous_status, new_status, action, new_eval, lost_minutes)
+                _impact_dict(
+                    row,
+                    previous_status,
+                    new_status,
+                    action,
+                    new_eval,
+                    lost_minutes,
+                    previously_withdrawn=previously_withdrawn,
+                )
             )
 
         summary = {
             "affected_orders": len(impacts),
             "newly_marked_withdraw_required": len(newly_marked),
+            "already_withdrawn_preserved": len(withdrawn_preserved),
             **summary_counts,
         }
         cursor = conn.execute(
@@ -232,8 +291,9 @@ def correct_batch_version(
                 """
                 INSERT INTO correction_impact(
                     event_id, order_no, previous_status, new_status, action,
-                    still_satisfies, lost_minutes_json, reasons_json, evaluation_json
-                ) VALUES (?,?,?,?,?,?,?,?,?)
+                    still_satisfies, previously_withdrawn,
+                    lost_minutes_json, reasons_json, evaluation_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     event_id,
@@ -242,16 +302,12 @@ def correct_batch_version(
                     imp["new_status"],
                     imp["action"],
                     1 if imp["still_satisfies"] else 0,
+                    1 if imp["previously_withdrawn"] else 0,
                     json.dumps(imp["lost_basis_minutes"]),
                     json.dumps(imp["reasons"], ensure_ascii=False),
                     json.dumps(imp["evaluation"], ensure_ascii=False),
                 ),
             )
-
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
 
     report = _build_report(
         correction_id=event_id,
@@ -290,6 +346,9 @@ def _build_report(
     newly_marked = [
         imp["order_no"] for imp in impacts if imp["action"] == ACTION_MARK_WITHDRAW
     ]
+    previously_withdrawn = [
+        imp["order_no"] for imp in impacts if imp["previously_withdrawn"]
+    ]
     return {
         "correction_id": correction_id,
         "batch_id": batch_id,
@@ -301,8 +360,10 @@ def _build_report(
         "summary": {
             "affected_orders": len(impacts),
             "newly_marked_withdraw_required": len(newly_marked),
+            "already_withdrawn_preserved": len(previously_withdrawn),
         },
         "withdraw_required_orders": newly_marked,
+        "previously_withdrawn_orders": previously_withdrawn,
         "unsatisfied_orders": unsatisfied,
         "orders": impacts,
     }
@@ -351,11 +412,13 @@ def get_correction(conn: sqlite3.Connection, correction_id: int) -> dict[str, An
                 "new_status": row["new_status"],
                 "action": row["action"],
                 "still_satisfies": bool(row["still_satisfies"]),
+                "previously_withdrawn": bool(row["previously_withdrawn"]),
                 "lost_basis_minutes": json.loads(row["lost_minutes_json"] or "[]"),
                 "reasons": json.loads(row["reasons_json"] or "[]"),
                 "evaluation": json.loads(row["evaluation_json"] or "{}"),
             }
         )
+    withdrawn_orders = _withdrawn_orders_at_event(conn, impacts_rows)
     return {
         "correction_id": ev["id"],
         "batch_id": ev["batch_id"],
@@ -368,5 +431,15 @@ def get_correction(conn: sqlite3.Connection, correction_id: int) -> dict[str, An
         "withdraw_required_orders": [
             o["order_no"] for o in orders if o["action"] == ACTION_MARK_WITHDRAW
         ],
+        "previously_withdrawn_orders": [o["order_no"] for o in orders if o["previously_withdrawn"]],
         "orders": orders,
+        "receipt": {
+            "orders_kept_withdrawn": withdrawn_orders,
+            "message": (
+                "已撤回为终态：本次更正照常更新批次版号并重核，"
+                "下列单据保持已撤回，撤回时间与原因沿用首次成功撤回的记录。"
+                if withdrawn_orders
+                else "本次更正未涉及已撤回单据。"
+            ),
+        },
     }

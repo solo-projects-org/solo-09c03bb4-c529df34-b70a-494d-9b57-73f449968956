@@ -4,20 +4,25 @@
 
 * 每个请求/服务流程使用独立连接；
 * 开启 WAL，更正事务（写）与查单（读）可以并发，读不会被写阻塞；
-* ``busy_timeout`` 让写锁冲突短暂等待而不是立刻报错；
-* 更正流程使用 ``isolation_level=None`` 的连接并显式
-  ``BEGIN IMMEDIATE / COMMIT / ROLLBACK``，保证“改版号 + 撤回标记”
-  在同一个事务里一起生效或一起回滚。
+* ``busy_timeout`` 让写锁冲突短暂等待而不是立刻报错；所有写流程走
+  ``immediate_transaction``：先 ``BEGIN IMMEDIATE`` 拿写锁、再读取/修改
+  最新状态，拿锁超时则统一返回可重试的 409 ``write_conflict`` 并整体回滚；
+* 更正流程在同一事务里更新版号、重核并迁移单据状态，保证
+  “改版号 + 撤回标记”一起生效或一起回滚。
 """
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from .config import db_path
+from .errors import ApiError
 
 
 def now_str() -> str:
@@ -116,6 +121,7 @@ CREATE TABLE IF NOT EXISTS correction_impact (
     new_status        TEXT NOT NULL,
     action            TEXT NOT NULL,
     still_satisfies   INTEGER NOT NULL,
+    previously_withdrawn INTEGER NOT NULL DEFAULT 0,
     lost_minutes_json TEXT NOT NULL DEFAULT '[]',
     reasons_json      TEXT NOT NULL DEFAULT '[]',
     evaluation_json   TEXT NOT NULL DEFAULT '{}'
@@ -148,9 +154,111 @@ def connect(path: Optional[str | Path] = None) -> sqlite3.Connection:
     return conn
 
 
+def _is_lock_conflict(exc: sqlite3.OperationalError) -> bool:
+    """SQLite 的写锁等待超时/忙错误（``database is locked`` / ``busy``）。"""
+    message = str(exc).lower()
+    return "database is locked" in message or "database is busy" in message
+
+
+def _write_conflict(operation: str) -> ApiError:
+    return ApiError(
+        409,
+        "write_conflict",
+        (
+            f"并发写入冲突：{operation} 在等待其他写入结束后仍未取得写锁；"
+            "本轮请求已整体回退、未留下改动，请稍后重试。"
+        ),
+        extra={"retryable": True, "operation": operation},
+    )
+
+
+def _rollback_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute("ROLLBACK")
+    except sqlite3.OperationalError:
+        # 连接可能尚未进入事务，或事务已被 SQLite 自动回滚。
+        pass
+
+
+def _busy_retry_enabled() -> bool:
+    """是否在 ``busy_timeout`` 耗尽后再补一次短退避重试（默认开启）。"""
+    return os.getenv("SOIL_BUSY_RETRY", "1").strip() != "0"
+
+
+@contextmanager
+def immediate_transaction(
+    conn: sqlite3.Connection, operation: str = "write"
+) -> Iterator[None]:
+    """显式 ``BEGIN IMMEDIATE`` 写事务：先排队拿写锁，再读取最新状态。
+
+    并发写的正确性依赖这一点：只有拿到写锁后才读取并修改业务状态，
+    因此不会把事务开始前读到的旧状态写回去。拿锁/提交阶段遇到忙错误时
+    统一转换为可重试的 409 ``write_conflict``；任何异常都会 ROLLBACK，
+    保证“冲突退回或写入失败不留改动”。
+
+    默认在 ``busy_timeout`` 耗尽后仍补一次短退避重试（``SOIL_BUSY_RETRY=0``
+    关闭），目的是把“前一笔写入已经结束、按最新状态处理”作为常规路径，
+    只有前一笔迟迟不结束才提示调用方重试。
+    """
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        if not _is_lock_conflict(exc):
+            raise
+        if not _busy_retry_enabled():
+            raise _write_conflict(operation) from exc
+        time.sleep(0.05)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as retry_exc:
+            if _is_lock_conflict(retry_exc):
+                raise _write_conflict(operation) from retry_exc
+            raise
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        _rollback_quietly(conn)
+        if _is_lock_conflict(exc):
+            raise _write_conflict(operation) from exc
+        raise
+    except BaseException:
+        _rollback_quietly(conn)
+        raise
+    try:
+        conn.execute("COMMIT")
+    except sqlite3.OperationalError as exc:
+        _rollback_quietly(conn)
+        if _is_lock_conflict(exc):
+            raise _write_conflict(operation) from exc
+        raise
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """为已存在的旧库补齐新增列（幂等）。
+
+    已有 Compose 数据卷里的 ``correction_impact`` 可能缺少
+    ``previously_withdrawn`` 列；``CREATE TABLE IF NOT EXISTS`` 不会补列，
+    因此这里显式检查 ``PRAGMA table_info`` 后 ``ALTER TABLE``。
+    """
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(correction_impact)").fetchall()
+    }
+    if "previously_withdrawn" not in columns:
+        try:
+            conn.execute(
+                "ALTER TABLE correction_impact "
+                "ADD COLUMN previously_withdrawn INTEGER NOT NULL DEFAULT 0"
+            )
+        except sqlite3.OperationalError as exc:
+            # 多进程同时启动时另一个进程可能已补上该列；重复列错误可忽略。
+            if "duplicate column name" not in str(exc).lower():
+                raise
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     """建表并写入内置版号字典（幂等）。"""
     conn.executescript(SCHEMA_SQL)
+    _migrate_schema(conn)
     for item in SEED_VERSIONS:
         conn.execute(
             """

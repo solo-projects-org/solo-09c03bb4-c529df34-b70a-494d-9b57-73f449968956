@@ -132,6 +132,38 @@ Content-Type: application/json
 
 { "reason": "演示：按更正影响清单执行撤回" }
 
+### 15a. 重复撤回 => 409 already_withdrawn（不会覆盖首次撤回的时间与原因）
+POST {{base}}/api/recheck-orders/RC-DEMO-MAIN/withdraw
+Content-Type: application/json
+
+{ "reason": "第二次不同原因，不应覆盖" }
+
+### 15b. 【交错】撤回之后才做版号更正：版号照常改，单据保持 withdrawn
+#     理由：已撤回是终态。响应里 previously_withdrawn_orders 含该单，
+#     逐单影响 action=withdrawn_untouched、previously_withdrawn=true；
+#     withdraw_required_orders 不应包含它。
+PATCH {{base}}/api/batches/B-DEMO-SURFACE/version
+Content-Type: application/json
+
+{
+  "version": "MSG-V2",
+  "reason": "撤回后补做版号更正"
+}
+
+### 15c. 更正审计回执：receipt.orders_kept_withdrawn 记明该单原先已撤回
+#      （把路径中的 3 换成上一步返回的 correction_id）
+GET {{base}}/api/corrections/3
+
+### 15d. 已撤回单再尝试下发 => 409 order_withdrawn，不得改回已下发
+POST {{base}}/api/recheck-orders/RC-DEMO-MAIN/issue
+
+### 15e. 须撤回清单中不应再出现该单
+GET {{base}}/api/recheck-orders?status=withdraw_required
+
+### 15f. 写入相撞提示（可重试）：若另一写事务久未结束，写接口返回
+#      409 {"error":"write_conflict","retryable":true,"operation":"..."}
+#      请求整体回退、无改动；拿到锁后重放同一请求即按最新状态处理。
+
 ### 16. 查看批次与全部读数 / 更正记录列表
 GET {{base}}/api/batches/B-DEMO-SURFACE
 GET {{base}}/api/corrections
