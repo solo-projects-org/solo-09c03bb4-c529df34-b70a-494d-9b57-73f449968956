@@ -1,0 +1,31 @@
+services:
+  soil-recheck-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: soil-recheck-api:1.0.0
+    container_name: soil-recheck-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内 SQLite 文件放在命名卷 /app/data 中，重建容器数据不丢。
+      SOIL_DB_PATH: /app/data/soil.db
+      SOIL_HOST: "0.0.0.0"
+      SOIL_PORT: "8000"
+    volumes:
+      - soil-data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3); assert json.load(r)['status']=='ok'"
+      interval: 5s
+      timeout: 5s
+      start_period: 8s
+      retries: 12
+
+volumes:
+  soil-data:
+    name: soil-recheck-data

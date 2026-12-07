@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 本地 SQLite 数据（容器使用命名卷；本地自测使用临时目录）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 编辑器/系统
+.DS_Store
+*.swp

@@ -1,0 +1,137 @@
+# 墒情复测单服务 · 可试跑 API 请求集合
+# 适用：VS Code「REST Client」插件、JetBrains HTTP Client，或把每个请求体交给 curl。
+# 前置：docker compose up --build -d （或本地 uvicorn app.main:app --port 8000）
+# 重置演示数据：docker compose down -v 后重新 up（脚本 examples/try_api.sh 用唯一 ID，可重复运行）。
+
+@base = http://localhost:8000
+
+### 0. 健康检查
+GET {{base}}/api/health
+
+### 1. 查看内置版号字典（MSG-V1=换探头前 moisture→表层；MSG-V2=换探头后→根层）
+GET {{base}}/api/versions
+
+### 2. （可选）登记一个新版号及其 moisture 指称层，layer 接受 surface/表层、root/根层
+POST {{base}}/api/versions
+Content-Type: application/json
+
+{
+  "version": "MSG-V3",
+  "layer": "surface",
+  "label": "备用旧探头版号",
+  "note": "演示版号字典可扩展"
+}
+
+### 3. 导入“换探头前”表层报文批次：版号 MSG-V1、地块 P-DEMO、分钟 0..5、含水率闭区间
+#    minute 0 有两份报数 [20,24] 与 [22,25]，同分钟同层取交集 => [22,24]
+POST {{base}}/api/batches
+Content-Type: application/json
+
+{
+  "batch_id": "B-DEMO-SURFACE",
+  "version": "MSG-V1",
+  "plot": "P-DEMO",
+  "note": "换探头前历史报文（moisture=表层）",
+  "readings": [
+    { "minute": 0, "moisture_low": 20, "moisture_high": 24, "ref": "S0-a" },
+    { "minute": 0, "moisture_range": [22, 25], "ref": "S0-b" },
+    { "minute": 1, "moisture_interval": [21, 23], "ref": "S1" },
+    { "minute": 2, "interval": { "low": 20, "high": 22 }, "ref": "S2" },
+    { "minute": 3, "moisture_range": [23, 25], "ref": "S3" },
+    { "minute": 4, "low": 21, "high": 23, "ref": "S4" },
+    { "minute": 5, "moisture_range": [20, 22], "ref": "S5" }
+  ]
+}
+
+### 4. 导入“换探头后”根层报文批次：版号 MSG-V2、同地块、同分钟坐标
+POST {{base}}/api/batches
+Content-Type: application/json
+
+{
+  "batch_id": "B-DEMO-ROOT",
+  "version": "MSG-V2",
+  "plot": "P-DEMO",
+  "note": "换探头后历史报文（moisture 改指根层）",
+  "readings": [
+    { "minute": 0, "moisture_range": [14, 16], "ref": "R0" },
+    { "minute": 1, "moisture_range": [15, 17], "ref": "R1" },
+    { "minute": 2, "moisture_range": [13, 15], "ref": "R2" },
+    { "minute": 3, "moisture_range": [16, 18], "ref": "R3" },
+    { "minute": 4, "moisture_range": [14, 16], "ref": "R4" },
+    { "minute": 5, "moisture_range": [13, 15], "ref": "R5" }
+  ]
+}
+
+### 5. 登记主复测单 RC-DEMO-MAIN：[0,5] 起止都计入，阈值 3 个百分点（严格超过）
+#    逐分钟保守最小差值 S.lo-R.hi = [6,4,5,5,5,5]，跨分钟最小值 4（第1分钟）> 3
+#    => 201 且 status=issued（已下发）
+POST {{base}}/api/recheck-orders
+Content-Type: application/json
+
+{
+  "order_no": "RC-DEMO-MAIN",
+  "plot": "P-DEMO",
+  "minute_start": 0,
+  "minute_end": 5,
+  "threshold_pp": 3
+}
+
+### 6. 边界单：阈值=4，而最小差值恰为 4，“超过”不含等于 => status=registered（未下发）
+POST {{base}}/api/recheck-orders
+Content-Type: application/json
+
+{
+  "order_no": "RC-DEMO-EQ",
+  "plot": "P-DEMO",
+  "minute_start": 0,
+  "minute_end": 5,
+  "threshold_pp": 4
+}
+
+### 7. 查询复测单列表（可按 plot / status 过滤）
+GET {{base}}/api/recheck-orders?plot=P-DEMO
+
+### 8. 查看主单与逐分钟核算明细
+GET {{base}}/api/recheck-orders/RC-DEMO-MAIN
+
+### 9. 【关键】只更正表层批次的版号：MSG-V1 -> MSG-V2
+#    该批读数改按根层解释，P-DEMO 的 0..5 分钟失去表层依据；
+#    主单由 issued 原子转为 withdraw_required（须撤回），响应列出失据分钟 [0,1,2,3,4,5]
+PATCH {{base}}/api/batches/B-DEMO-SURFACE/version
+Content-Type: application/json
+
+{
+  "version": "MSG-V2",
+  "reason": "版号录入错误：该批实为换探头后的根层报文"
+}
+
+### 10. 查主单：status 应为 withdraw_required
+GET {{base}}/api/recheck-orders/RC-DEMO-MAIN
+
+### 11. 查看更正影响审计（单号、动作、失据分钟、逐分钟核算）
+GET {{base}}/api/corrections/1
+
+### 12. 版号改回（依据恢复）：当前核算重新通过，但主单仍保持须撤回（粘性，不自动生效）
+PATCH {{base}}/api/batches/B-DEMO-SURFACE/version
+Content-Type: application/json
+
+{
+  "version": "MSG-V1",
+  "reason": "复核后改回原版号"
+}
+
+### 13. 手动重新核算：evaluation.passes=true，但 status 仍是 withdraw_required、sticky_withdraw=true
+POST {{base}}/api/recheck-orders/RC-DEMO-MAIN/evaluate
+
+### 14. 对须撤回单尝试下发 => 409 withdraw_required_sticky（恢复也不能自动/手动复活）
+POST {{base}}/api/recheck-orders/RC-DEMO-MAIN/issue
+
+### 15. 人工确认撤回 => withdrawn
+POST {{base}}/api/recheck-orders/RC-DEMO-MAIN/withdraw
+Content-Type: application/json
+
+{ "reason": "演示：按更正影响清单执行撤回" }
+
+### 16. 查看批次与全部读数 / 更正记录列表
+GET {{base}}/api/batches/B-DEMO-SURFACE
+GET {{base}}/api/corrections
